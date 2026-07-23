@@ -40,16 +40,32 @@ class NxDTracer(torch.fx.Tracer):
 
 
 if is_hf_transformers_available():
-    from transformers.utils.fx import HFTracer
+    try:
+        from transformers.utils.fx import HFTracer
+        _HAS_HF_TRACER = True
+    except ImportError:
+        # Transformers 5 removed the HFTracer shim.  NxD's wrapper only needs
+        # the torch.fx tracing contract for model graph construction, so use
+        # the local tracer as a compatibility fallback.  Model-specific
+        # symbolic hooks remain opt-in through leaf_modules/autowrap config.
+        HFTracer = NxDTracer
+        _HAS_HF_TRACER = False
 
-    class HFTracerWrapper(NxDTracer, HFTracer):
-        def __init__(self, **config) -> None:
-            super().__init__(
-                autowrap_modules=config["autowrap_modules"],
-                autowrap_functions=config["autowrap_functions"],
-            )
-            self.leaf_modules = config.get("leaf_modules", ())
-            self.name = "HF"
+    if _HAS_HF_TRACER:
+        class HFTracerWrapper(NxDTracer, HFTracer):
+            def __init__(self, **config) -> None:
+                super().__init__(
+                    autowrap_modules=config["autowrap_modules"],
+                    autowrap_functions=config["autowrap_functions"],
+                )
+                self.leaf_modules = config.get("leaf_modules", ())
+                self.name = "HF"
+    else:
+        class HFTracerWrapper(NxDTracer):
+            def __init__(self, **config) -> None:
+                super().__init__()
+                self.leaf_modules = config.get("leaf_modules", ())
+                self.name = "HF-compat"
 
 
 class TorchTracerWrapper(NxDTracer, torch.fx.Tracer):
