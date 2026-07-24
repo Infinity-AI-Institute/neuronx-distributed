@@ -201,18 +201,6 @@ class NxDModel(torch.nn.Module):
         else:
             self.initialize_spmd_models([],self.weights, start_rank)
 
-    @torch.jit.export
-    def write_to_neuron_buffer(self, tensor: torch.Tensor, buffer_key: str, rank: int):
-        """Update a persistent SPMD state buffer in-place.
-
-        This mirrors the newer NxDModel buffer API and gives applications a
-        supported seam for transferring KV state between separate context and
-        token graphs.  The Python ``state`` list is shared with the compiled
-        SPMDModel handles, so ``copy_`` updates the actual Neuron buffer.
-        """
-        assert len(self.state) > rank and buffer_key in self.state[rank]
-        self.state[rank][buffer_key].copy_(tensor)
-
     @torch.jit.unused
     def mock_initialization(self, mock: bool):
         """
