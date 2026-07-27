@@ -4,6 +4,7 @@ import torch
 from torch import nn
 
 from neuronx_distributed.modules.moe.model import MoE
+from neuronx_distributed.modules.moe.model_utils import ACT2FN
 
 
 class _RecordingRouter(nn.Module):
@@ -72,3 +73,9 @@ def test_compute_bound_routes_and_executes_experts_from_distinct_inputs(monkeypa
     torch.testing.assert_close(moe.router.seen, router_input)
     torch.testing.assert_close(moe.expert_mlps.seen, expert_input.reshape(-1, 4))
     torch.testing.assert_close(output, expert_input + 1)
+
+
+def test_gelu_tanh_approx_matches_gemma_activation():
+    values = torch.linspace(-4, 4, 33)
+    expected = torch.nn.functional.gelu(values, approximate="tanh")
+    torch.testing.assert_close(ACT2FN["gelu_tanh_approx"](values), expected)

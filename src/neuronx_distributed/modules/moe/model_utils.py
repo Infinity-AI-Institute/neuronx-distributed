@@ -10,6 +10,9 @@ logger = get_logger()
 
 ACT2FN: Dict[str, Callable] = {
     "gelu": F.gelu,
+    "gelu_tanh_approx": lambda hidden_states: F.gelu(
+        hidden_states, approximate="tanh"
+    ),
     "leaky_relu": F.leaky_relu,
     "relu": F.relu,
     "sigmoid": torch.sigmoid,
