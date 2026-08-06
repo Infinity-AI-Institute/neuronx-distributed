@@ -151,17 +151,36 @@ class MoE(torch.nn.Module):
             )
             self.moe_fused_tkg.eval()
 
-    def _forward_compute_bound(self, hidden_states, padding_mask=None):
+    def _forward_compute_bound(
+        self,
+        hidden_states,
+        padding_mask=None,
+        router_hidden_states=None,
+    ):
         """
         MoE forward pass for compute-bound workloads. Compute-bound workloads are almost always context encoding workloads.
+
+        ``router_hidden_states`` lets architectures with distinct router and
+        expert normalization paths route from one tensor while executing the
+        expert MLPs on another. When omitted, the existing single-input
+        behavior is unchanged.
         """
+        has_separate_router_input = router_hidden_states is not None
+        if router_hidden_states is None:
+            router_hidden_states = hidden_states
+
         if self.rmsnorm is not None:
             hidden_states = self.rmsnorm(hidden_states)
 
         if self.token_shuffle_group_size > 1:
+            if has_separate_router_input:
+                raise ValueError(
+                    "Separate router inputs are not supported with token shuffling"
+                )
             hidden_states, shuffle_permutation = token_shuffling.token_shuffle(
                 hidden_states, seed=self.token_shuffle_seed
             )
+            router_hidden_states = hidden_states
             if self.token_shuffle_seed is not None:
                 # store for debugging purpose, which is when user specifies a seed
                 self.shuffle_permutation = shuffle_permutation
@@ -175,7 +194,7 @@ class MoE(torch.nn.Module):
         early_affinities_ag = use_index_calc_kernel and self.sequence_parallel_enabled and self.router.sequence_parallel_enabled
         if early_affinities_ag:
             # Pull router + router collectives to before the hidden all-gather of seq parallel
-            router_logits, expert_affinities, expert_index = self.router(hidden_states)
+            router_logits, expert_affinities, expert_index = self.router(router_hidden_states)
             expert_affinities_masked_full = self.expert_mlps.get_full_expert_affinities_masked(expert_affinities, expert_index)
 
         if self.sequence_parallel_enabled:
@@ -190,6 +209,16 @@ class MoE(torch.nn.Module):
         else:
             full_hidden_states = hidden_states
 
+        if self.sequence_parallel_enabled:
+            full_router_hidden_states = mappings.gather_from_sequence_parallel_region(
+                router_hidden_states,
+                sequence_dimension=self.sequence_dimension,
+                to_model_parallel=False,
+                process_group=self.tensor_parallel_group,
+            )
+        else:
+            full_router_hidden_states = router_hidden_states
+
         # full_hidden_states: (S, B, H) or (B, S, H)
         full_hidden_states_shape = full_hidden_states.shape
         hidden_states_shape = hidden_states.shape
@@ -199,9 +228,9 @@ class MoE(torch.nn.Module):
         # router_logits: (T, E), expert_affinities: (T, E), expert_index: (T, top_k)
         if not early_affinities_ag:
             if self.router.sequence_parallel_enabled:
-                router_logits, expert_affinities, expert_index = self.router(hidden_states)
+                router_logits, expert_affinities, expert_index = self.router(router_hidden_states)
             else:
-                router_logits, expert_affinities, expert_index = self.router(full_hidden_states)
+                router_logits, expert_affinities, expert_index = self.router(full_router_hidden_states)
 
         if not self.ep_enabled:
             # All-Reduce expert_affinities gradients in backward pass, to account for delayed output All-Reduce
@@ -257,7 +286,14 @@ class MoE(torch.nn.Module):
             return_op += (expert_index,)
         return return_op
 
-    def forward(self, hidden_states, padding_mask=None, is_speculative_decoding=False, residual=None):
+    def forward(
+        self,
+        hidden_states,
+        padding_mask=None,
+        is_speculative_decoding=False,
+        residual=None,
+        router_hidden_states=None,
+    ):
         """
         Forward pass of the MoE layer.
 
@@ -291,16 +327,28 @@ class MoE(torch.nn.Module):
             residual: (Optional) Tensor of same shape as hidden_states, containing the residual connection from the beginning of the MoE layer. 
         """
         seq_len = hidden_states.shape[self.sequence_dimension]
-        if (seq_len == 1 or is_speculative_decoding) and self.moe_fused_tkg is not None:  # spec decode and normal tkg will use the fused kernel
+        if (
+            router_hidden_states is None
+            and (seq_len == 1 or is_speculative_decoding)
+            and self.moe_fused_tkg is not None
+        ):  # spec decode and normal tkg will use the fused kernel
             return self.moe_fused_tkg(hidden_states, residual=residual)
         else:
             # Fused residual add is not supported in _forward_compute_bound, so compute it in torch here.
             if residual is not None:
                 hidden_states = hidden_states + residual
                 residual = hidden_states.clone()
-                return self._forward_compute_bound(hidden_states, padding_mask) + (residual,)
+                return self._forward_compute_bound(
+                    hidden_states,
+                    padding_mask,
+                    router_hidden_states=router_hidden_states,
+                ) + (residual,)
             else:
-                return self._forward_compute_bound(hidden_states, padding_mask)
+                return self._forward_compute_bound(
+                    hidden_states,
+                    padding_mask,
+                    router_hidden_states=router_hidden_states,
+                )
 
     def _apply_shared_experts(self, output, full_hidden_states, hidden_states, hidden_states_shape, seq_len):
         """
